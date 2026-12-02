@@ -153,6 +153,32 @@ def _short(machine_no: int) -> str:
     return str(machine_no)
 
 
+def _find_pred_cycle(pred: list[Optional[tuple[int, int]]], n: int) -> Optional[list[int]]:
+    """在前驱指针图中找一个有向环，返回环上的边下标列表。
+
+    Bellman-Ford 的前驱指针每个节点至多一个；负环可达时前驱图必含环。
+    常规沿违例边终点回溯在「负环经过基准点 Z（源点距离固定为 0、无 older 前驱）」
+    时会断裂，这里改为扫描所有起点、用位置表直接定位重复节点，稳妥恢复整条环。
+    """
+    for start in range(n):
+        seen: dict[int, int] = {}
+        x: Optional[int] = start
+        path_edges: list[int] = []
+        while x is not None and x not in seen:
+            seen[x] = len(path_edges)
+            p = pred[x]
+            if p is None:
+                break
+            _pu, ei = p
+            path_edges.append(ei)  # 边 pu -> x，即节点 x 的前驱边
+            x = _pu
+        if x is not None and x in seen:
+            cycle_edges = path_edges[seen[x]:]
+            if cycle_edges:
+                return cycle_edges
+    return None
+
+
 def bellman_ford(
     system: System, source: int, extract_cycle: bool = False
 ) -> tuple[list[Optional[int]], Optional[dict]]:
@@ -221,6 +247,12 @@ def bellman_ford(
                 break
         cycle_info["edges"] = seen_edges
         cycle_info["nodes"] = nodes
+        if not cycle_info["edges"]:
+            # 回溯在基准点处断裂（负环经过源点 Z）时，用前驱图直接找环。
+            robust = _find_pred_cycle(pred, n)
+            if robust:
+                cycle_info["edges"] = robust
+                cycle_info["extracted_by"] = "pred_cycle_scan"
     return dist, cycle_info
 
 

@@ -63,6 +63,16 @@ class CorrectionIn(BaseModel):
     a: Optional[int] = Field(default=None, ge=1, le=100_000, description="可选：更正第一台机号（需与 b 同时给出）")
     b: Optional[int] = Field(default=None, ge=1, le=100_000, description="可选：更正第二台机号（需与 a 同时给出）")
     reason: Optional[str] = Field(default=None, max_length=500)
+    recompute_delay_seconds: Optional[float] = Field(
+        default=None, ge=0, le=60,
+        description="演示/自测钩子：本作业重算前的人为延时秒数，覆盖服务端 "
+                    "DOME_RECOMPUTE_DELAY_SECONDS；用于在 /docs 观察两单并行与落库先后",
+    )
+    inject_fault: bool = Field(
+        default=False,
+        description="自测钩子：在重算阶段注入一次失败以验证失败作业释放名额；"
+                    "仅当服务端 DOME_FAULT_HOOK=true 时生效，否则忽略",
+    )
 
     @model_validator(mode="after")
     def _check(self) -> "CorrectionIn":

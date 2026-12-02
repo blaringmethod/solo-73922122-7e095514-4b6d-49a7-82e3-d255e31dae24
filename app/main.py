@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse
 from . import config, storage
 from .errors import DomainError
 from .schemas import CompleteIn, CorrectionIn, DispatchIn, ProjectorIn, ProjectorsBulkIn, ResetIn, SeamIn, SeamsBulkIn
-from .worker import CorrectionWorker
+from .worker import CorrectionWorkerPool
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,17 +32,21 @@ log = logging.getLogger("dome.api")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     storage.init_db()
+    # 上次进程残留的 running 作业先收尾，避免其阻塞同接缝队列。
+    recovered = storage.recover_interrupted_jobs()
     seeded = False
     if config.SEED_DEMO:
         seeded = storage.seed_demo_if_empty()
-    worker = CorrectionWorker()
+    worker = CorrectionWorkerPool()
     worker.start()
     app.state.worker = worker
     app.state.seeded_demo = seeded
     log.info(
-        "%s v%s ready | db=%s reset=%s seed=%s recompute_delay=%.2fs",
+        "%s v%s ready | db=%s reset=%s seed=%s recompute_delay=%.2fs "
+        "worker_slots=%s fault_hook=%s recovered_jobs=%s",
         config.APP_NAME, config.APP_VERSION, config.DB_PATH,
         config.ENABLE_RESET, config.SEED_DEMO, config.RECOMPUTE_DELAY_SECONDS,
+        config.WORKER_CONCURRENCY, config.FAULT_HOOK_ENABLED, recovered,
     )
     yield
     worker.stop()
@@ -58,8 +62,13 @@ app = FastAPI(
         "- 领单时上报机号与当前档位，系统只保留发单时仍使全场有共同解的档位，"
         "取离当前最近者；无解则提示且不发单；\n"
         "- 已发档位固定，重领返回原单；报完工不分先后、可重复；\n"
-        "- 接缝更正先过「已发档位相容闸门」，不相容即退回（原接缝/工单照用），"
-        "相容则入队后台重算应用；领单与完工不等待更正算完。"
+        "- 接缝更正先过「已发档位相容闸门」，不相容即 409 退回（原接缝/工单照用），"
+        "相容则入队后台重算应用；领单与完工不等待更正算完；\n"
+        "- 后台最多 2 单同时重算：不同接缝并行、先算完先落库；同一接缝严格按入队顺序"
+        "给出生效/退回结果，一条接缝的积压不占另一条接缝的名额；\n"
+        "- 每单落库时按当时生效的全部公差与已发工单复核；两单分开可行、合起来无解时，"
+        "后落库的一单退回并保留先落库结果；失败作业释放名额；全场重置后旧作业凭世代号"
+        "围栏，绝不触碰新场（即使编号重用）。"
     ),
     lifespan=lifespan,
 )
@@ -88,10 +97,17 @@ def root() -> dict[str, Any]:
     }
 
 
-@app.get("/api/health", tags=["meta"], summary="健康检查")
+@app.get("/api/health", tags=["meta"], summary="健康检查（含 DB 探测与后台池配置）")
 def health() -> dict[str, Any]:
     db_ok = storage.ping()
-    return {"ok": db_ok, "status": "ok" if db_ok else "degraded", "db": config.DB_PATH}
+    return {
+        "ok": db_ok,
+        "status": "ok" if db_ok else "degraded",
+        "db": config.DB_PATH,
+        "field_epoch": storage.current_field_epoch() if db_ok else None,
+        "worker_concurrency": config.WORKER_CONCURRENCY,
+        "fault_hook_enabled": config.FAULT_HOOK_ENABLED,
+    }
 
 
 @app.get("/api/state", tags=["query"], summary="全场快照：投影机/接缝/工单/更正/作业")
@@ -110,8 +126,13 @@ def admin_reset(body: ResetIn) -> dict[str, Any]:
         )
     if not body.confirm:
         raise DomainError(400, "CONFIRM_REQUIRED", "请在请求体中传 {\"confirm\": true} 以确认清空")
-    storage.reset_all()
-    return {"ok": True, "message": "全场数据已清空（投影机、接缝、工单、更正、作业）"}
+    new_epoch = storage.reset_all()
+    return {
+        "ok": True,
+        "message": "全场数据已清空（投影机、接缝、工单、更正、作业），全场世代号 +1；"
+                   "仍在重算的旧作业将被世代围栏丢弃，不会触碰新场",
+        "field_epoch": new_epoch,
+    }
 
 
 # ---------------------------------------------------------------- 投影机
@@ -211,7 +232,7 @@ def get_order_by_machine(machine_no: int) -> dict[str, Any]:
 # ---------------------------------------------------------------- 接缝更正
 
 @app.post("/api/seams/{seam_id}/corrections", tags=["corrections"],
-          summary="提交接缝更正：不相容即 409 退回；相容则 202 入队异步应用")
+          summary="提交接缝更正：不相容即 409 退回；相容则 202 入队后台 2 槽池重算")
 def submit_correction(seam_id: int, body: CorrectionIn) -> JSONResponse:
     result = storage.submit_correction(
         target_seam_id=seam_id,
@@ -220,18 +241,33 @@ def submit_correction(seam_id: int, body: CorrectionIn) -> JSONResponse:
         new_a=body.a,
         new_b=body.b,
         reason=body.reason,
+        recompute_delay_seconds=body.recompute_delay_seconds,
+        inject_fault=body.inject_fault,
     )
     corr = result["correction"]
+    job = result["job"]
     return JSONResponse(
         status_code=202,
         content={
             "ok": True,
-            "message": f"更正 {corr['correction_no']} 通过相容闸门，已入队后台重算应用",
+            "message": f"更正 {corr['correction_no']} 通过相容闸门，已入队后台重算应用"
+                       f"（最多 {config.WORKER_CONCURRENCY} 单并行；同接缝按入队顺序）",
             "correction": corr,
-            "job": result["job"],
-            "follow": f"GET /api/corrections/{corr['id']} 查看 applying/applied 状态",
+            "job": job,
+            "follow": f"GET /api/corrections/{corr['id']} 查看 applying/applied/rejected 状态；"
+                      f"GET /api/worker/status 查看后台名额与活跃作业",
         },
     )
+
+
+@app.get("/api/worker/status", tags=["corrections"],
+         summary="后台更正池状态：名额数、存活 worker、当前活跃作业与计数")
+def worker_status() -> dict[str, Any]:
+    worker = getattr(app.state, "worker", None)
+    if worker is None:
+        return {"ok": True, "concurrency": config.WORKER_CONCURRENCY, "workers_alive": 0,
+                "active_jobs": [], "stats": {}}
+    return worker.status()
 
 
 @app.get("/api/corrections", tags=["corrections"], summary="列出全部更正单")

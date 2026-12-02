@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -88,16 +89,24 @@ CREATE TABLE IF NOT EXISTS jobs (
     payload     TEXT,
     result      TEXT,
     error       TEXT,
+    epoch       INTEGER NOT NULL DEFAULT 1,  -- 全场世代：每次 /api/admin/reset +1，旧作业凭此被围栏
     created_at  TEXT NOT NULL,
     started_at  TEXT,
     finished_at TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status_id ON jobs(status, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_ref ON jobs(ref_id);
+CREATE INDEX IF NOT EXISTS idx_corrections_seam_id ON corrections(target_seam_id, id);
 
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 """
+
+# 全场世代在 meta 中的键；reset 时单调 +1，作业入队时盖戳。
+FIELD_EPOCH_KEY = "field_epoch"
 
 
 def now_ts() -> str:
@@ -119,9 +128,38 @@ def init_db() -> None:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(SCHEMA)
+        # 旧库平滑迁移：jobs.epoch 列是本次并发/世代围栏改造新增。
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "epoch" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1")
+            log.info("migrated jobs table: added epoch column")
+        # 全场世代初始为 1（reset 时在此基础上 +1）。
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES(?, '1')",
+            (FIELD_EPOCH_KEY,),
+        )
+        conn.commit()
     finally:
         conn.close()
     log.info("database initialized at %s", config.DB_PATH)
+
+
+def ensure_field_epoch(conn: sqlite3.Connection) -> int:
+    """在当前写事务内读取（必要时初始化）全场世代。"""
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (FIELD_EPOCH_KEY,)).fetchone()
+    if row is None:
+        conn.execute("INSERT INTO meta(key, value) VALUES(?, '1')", (FIELD_EPOCH_KEY,))
+        return 1
+    return int(row["value"])
+
+
+def current_field_epoch() -> int:
+    conn = connect()
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key=?", (FIELD_EPOCH_KEY,)).fetchone()
+        return int(row["value"]) if row else 1
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------- 读取辅助
@@ -221,6 +259,7 @@ def correction_out(r: sqlite3.Row) -> dict[str, Any]:
 
 
 def job_out(r: sqlite3.Row) -> dict[str, Any]:
+    keys = r.keys()
     return {
         "id": r["id"],
         "job_type": r["job_type"],
@@ -229,6 +268,7 @@ def job_out(r: sqlite3.Row) -> dict[str, Any]:
         "payload": json.loads(r["payload"]) if r["payload"] else None,
         "result": json.loads(r["result"]) if r["result"] else None,
         "error": r["error"],
+        "epoch": int(r["epoch"]) if "epoch" in keys and r["epoch"] is not None else 1,
         "created_at": r["created_at"],
         "started_at": r["started_at"],
         "finished_at": r["finished_at"],
@@ -421,6 +461,7 @@ def state_snapshot() -> dict[str, Any]:
     conn = connect()
     try:
         return {
+            "field_epoch": ensure_field_epoch(conn),
             "projectors": [projector_out(r) for r in conn.execute("SELECT * FROM projectors ORDER BY machine_no").fetchall()],
             "seams": [seam_out(r) for r in conn.execute("SELECT * FROM seams WHERE status='active' ORDER BY ordinal, id").fetchall()],
             "orders": [order_out(r) for r in conn.execute("SELECT * FROM orders ORDER BY id").fetchall()],
@@ -560,6 +601,8 @@ def submit_correction(
     new_a: Optional[int] = None,
     new_b: Optional[int] = None,
     reason: Optional[str] = None,
+    recompute_delay_seconds: Optional[float] = None,
+    inject_fault: bool = False,
 ) -> dict[str, Any]:
     """提交接缝更正。
 
@@ -567,11 +610,16 @@ def submit_correction(
     更正后的区间/端点，做一次完整可行性判定。
       - 不可行 → 落一条 rejected 更正记录并抛 CorrectionRejected（HTTP 409），
         原接缝、原工单一律不动；
-      - 可行   → 落 accepted 更正 + pending 作业，立即返回（HTTP 202），
-        由后台 worker 异步应用并重算；领单/完工路径不等待该作业。
+      - 可行   → 落 accepted 更正 + pending 作业（盖当前全场世代 epoch），
+        立即返回（HTTP 202），由后台 2 槽 worker 池按「跨接缝并行、同接缝 FIFO」
+        认领应用；领单/完工路径不等待该作业。
+
+    recompute_delay_seconds / inject_fault 为演示与自测钩子（见 config）。
     """
     if new_dmin > new_dmax:
         raise DomainError(422, "INVALID_INTERVAL", f"更正区间非法：dmin={new_dmin} > dmax={new_dmax}")
+    if recompute_delay_seconds is not None and not (0.0 <= float(recompute_delay_seconds) <= 60.0):
+        raise DomainError(422, "INVALID_DELAY", "recompute_delay_seconds 必须在 [0, 60] 区间内")
 
     conn = connect()
     try:
@@ -648,9 +696,16 @@ def submit_correction(
             ),
         )
         cid = int(cur.lastrowid)
+        epoch = ensure_field_epoch(conn)
+        payload: dict[str, Any] = {"correction_no": correction_no, "epoch": epoch}
+        if recompute_delay_seconds is not None:
+            payload["recompute_delay_seconds"] = float(recompute_delay_seconds)
+        if inject_fault:
+            payload["inject_fault"] = True
         jcur = conn.execute(
-            "INSERT INTO jobs(job_type, ref_id, status, payload, created_at) VALUES('correction_apply',?,'pending',?,?)",
-            (cid, json.dumps({"correction_no": correction_no}, ensure_ascii=False), ts),
+            "INSERT INTO jobs(job_type, ref_id, status, payload, epoch, created_at) "
+            "VALUES('correction_apply',?,'pending',?,?,?)",
+            (cid, json.dumps(payload, ensure_ascii=False), epoch, ts),
         )
         job_id = int(jcur.lastrowid)
         crow = conn.execute("SELECT * FROM corrections WHERE id=?", (cid,)).fetchone()
@@ -676,13 +731,71 @@ def submit_correction(
 
 # ---------------------------------------------------------------- 后台 worker
 
-def claim_pending_job() -> Optional[dict[str, Any]]:
-    """认领一个待处理作业（短事务）。无作业返回 None。"""
+def recover_interrupted_jobs() -> int:
+    """进程启动恢复：上次进程残留的 `running` 作业已不可能被推进，标记为
+    job=error / correction=failed，避免它们在认领规则下永久挡住同一接缝的
+    后续更正；`pending` 作业保留，由新 worker 池继续认领。"""
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute("SELECT id, ref_id FROM jobs WHERE status='running'").fetchall()
+        ts = now_ts()
+        for r in rows:
+            conn.execute(
+                "UPDATE jobs SET status='error', error=?, finished_at=? WHERE id=?",
+                ("服务进程重启，作业中断（启动恢复标记），请重新提交更正", ts, r["id"]),
+            )
+            conn.execute(
+                "UPDATE corrections SET status='failed', "
+                "reject_reason=COALESCE(reject_reason, '服务重启导致更正作业中断，请重新提交'), "
+                "decided_at=COALESCE(decided_at, ?) "
+                "WHERE id=? AND status='applying'",
+                (ts, r["ref_id"]),
+            )
+        conn.commit()
+        if rows:
+            log.warning("recovered %d interrupted running job(s) -> error/failed", len(rows))
+        return len(rows)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def claim_next_job() -> Optional[dict[str, Any]]:
+    """认领一个当前可执行的待处理作业（短写事务，写锁串行化并发认领）。
+
+    调度语义：
+    - 两个 worker 线程各自只认一单，全局最多 2 单同时重算；
+    - 对同一 target_seam_id，只有「该接缝 id 最小的未终结作业」可被认领：
+      若存在 id 更小且状态为 pending/running 的同接缝作业，本作业跳过；
+      因而同一接缝严格按入队顺序推进——前一单到达终态后，下一单才会被认领，
+      生效/退回结果也按入队顺序给出；
+    - 一条接缝积压的后续更正全部停在 pending（不占 worker 名额），认领查询
+      会越过它们去选其他接缝的队首，故一条接缝的积压占不住另一条接缝的名额，
+      不同接缝可以先算完先落库。
+    """
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT * FROM jobs WHERE status='pending' ORDER BY id LIMIT 1"
+            """
+            SELECT j.*
+              FROM jobs j
+              JOIN corrections c ON c.id = j.ref_id
+             WHERE j.status = 'pending'
+               AND NOT EXISTS (
+                     SELECT 1
+                       FROM jobs j2
+                       JOIN corrections c2 ON c2.id = j2.ref_id
+                      WHERE c2.target_seam_id = c.target_seam_id
+                        AND j2.id < j.id
+                        AND j2.status IN ('pending', 'running')
+                 )
+             ORDER BY j.id
+             LIMIT 1
+            """
         ).fetchone()
         if row is None:
             conn.commit()
@@ -691,7 +804,12 @@ def claim_pending_job() -> Optional[dict[str, Any]]:
         conn.execute("UPDATE jobs SET status='running', started_at=? WHERE id=?", (ts, row["id"]))
         conn.execute("UPDATE corrections SET status='applying' WHERE id=?", (row["ref_id"],))
         conn.commit()
-        return job_out(conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone())
+        claimed = job_out(conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone())
+        log.info(
+            "claimed job %s (correction=%s seam via ref, epoch=%s)",
+            claimed["id"], claimed["ref_id"], claimed["epoch"],
+        )
+        return claimed
     except Exception:
         conn.rollback()
         raise
@@ -699,53 +817,148 @@ def claim_pending_job() -> Optional[dict[str, Any]]:
         conn.close()
 
 
-def run_correction_job(job_id: int) -> None:
-    """执行一次更正作业：重算（可含人为延时）→ 短事务内复核并应用。"""
-    conn = connect()
-    try:
-        job_row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-        if job_row is None:
-            return
-        corr_row = conn.execute("SELECT * FROM corrections WHERE id=?", (job_row["ref_id"],)).fetchone()
-        if corr_row is None:
-            raise DomainError(404, "CORRECTION_NOT_FOUND", f"更正单 {job_row['ref_id']} 不存在")
-        corr = correction_out(corr_row)
-        target_id = corr["target_seam_id"]
-        after = corr["after"]
-    finally:
-        conn.close()
+def _mark_job_terminal_error(
+    job_id: int, correction_id: int, epoch: int, exc: BaseException
+) -> None:
+    """技术失败兜底：作业置 error、更正置 failed（失败即释放 worker 名额）。
 
-    # —— 「更正算」阶段：不持有任何写锁，领单/完工可照常进行 ——
-    read_conn = connect()
-    try:
-        projectors = load_projectors(read_conn)
-        seams = load_active_seams(read_conn)
-        fixed = load_fixed_gears(read_conn)
-    finally:
-        read_conn.close()
-
-    if config.RECOMPUTE_DELAY_SECONDS > 0:
-        log.info("job %s: simulated recompute delay %.2fs", job_id, config.RECOMPUTE_DELAY_SECONDS)
-        import time
-        time.sleep(config.RECOMPUTE_DELAY_SECONDS)
-
-    proposed = [
-        Seam(id=s.id, ordinal=s.ordinal,
-             a=after["a"] if s.id == target_id else s.a,
-             b=after["b"] if s.id == target_id else s.b,
-             dmin=after["dmin"] if s.id == target_id else s.dmin,
-             dmax=after["dmax"] if s.id == target_id else s.dmax,
-             version=s.version)
-        for s in seams
-    ]
-    conflict = conflict_report(projectors, proposed, fixed)
-    assignment = solve_assignment(projectors, proposed, fixed) if conflict is None else None
-
-    # —— 应用阶段：短写事务，按最新已发档位再复核一次 ——
+    世代不匹配（全场重置后编号被新场重用）时绝不按 id 写任何行，
+    防止旧作业的失败收尾污染新场的接缝与作业。
+    """
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        target = conn.execute("SELECT * FROM seams WHERE id=? AND status='active'", (target_id,)).fetchone()
+        cur_epoch = ensure_field_epoch(conn)
+        jrow = conn.execute("SELECT epoch FROM jobs WHERE id=?", (job_id,)).fetchone()
+        job_epoch_now = int(jrow["epoch"]) if jrow is not None else None
+        if cur_epoch != epoch or jrow is None or job_epoch_now != epoch:
+            conn.commit()
+            log.warning(
+                "stale job %s (epoch=%s) error path fenced by reset "
+                "(current_epoch=%s, job_row_epoch=%s); no rows touched",
+                job_id, epoch, cur_epoch, job_epoch_now,
+            )
+            return
+        ts = now_ts()
+        conn.execute(
+            "UPDATE jobs SET status='error', error=?, finished_at=? WHERE id=?",
+            (f"{type(exc).__name__}: {exc}"[:2000], ts, job_id),
+        )
+        conn.execute(
+            "UPDATE corrections SET status='failed', reject_reason=? "
+            "WHERE id=? AND status IN ('applying', 'accepted')",
+            (f"后台重算失败：{type(exc).__name__}: {exc}"[:1000], correction_id),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        log.exception("failed to mark job %s terminal error", job_id)
+    finally:
+        conn.close()
+
+
+def execute_correction_job(job: dict[str, Any]) -> dict[str, Any]:
+    """执行一个已由 ``claim_next_job`` 认领的更正作业。
+
+    阶段：载入更正 →（不持锁）重算/可选延时/故障钩子 → 短写事务内按
+    **落库瞬间**生效的全部公差与已发工单做联合复核 → 应用或退回。
+
+    终态约定（worker 据此释放名额）：
+    - 成功应用：job=done(result.applied=true)，correction=applied；
+    - 落库复核无解（含与另一接缝先落库更正合起来无解）：job=done
+      (result.applied=false, reason_code=APPLY_TIME_JOINT_INFEASIBLE)，
+      correction=rejected，原接缝不动；
+    - 技术异常：job=error，correction=failed（由 ``_mark_job_terminal_error``
+      兜底，世代围栏保护）；
+    - 世代围栏命中（全场重置后旧作业）：不写任何行，返回 outcome=fenced。
+    本函数尽量不向 worker 线程抛异常。
+    """
+    job_id = int(job["id"])
+    job_epoch = int(job.get("epoch") or 1)
+    payload = job.get("payload") or {}
+    correction_id = int(job["ref_id"])
+
+    # 入口围栏：认领与开算之间全场可能已被重置（或测试直接投递旧作业字典）。
+    cur_epoch = current_field_epoch()
+    if cur_epoch != job_epoch:
+        log.warning(
+            "job %s epoch=%s stale at entry (current_epoch=%s); fenced, no touch",
+            job_id, job_epoch, cur_epoch,
+        )
+        return {"outcome": "fenced", "job_id": job_id, "epoch": job_epoch, "current_epoch": cur_epoch}
+
+    conn = connect()
+    try:
+        corr_row = conn.execute("SELECT * FROM corrections WHERE id=?", (correction_id,)).fetchone()
+    finally:
+        conn.close()
+    if corr_row is None:
+        log.warning("job %s: correction %s missing (field reset?); fenced", job_id, correction_id)
+        return {"outcome": "fenced", "job_id": job_id, "epoch": job_epoch}
+    corr = correction_out(corr_row)
+    target_id = corr["target_seam_id"]
+    after = corr["after"]
+
+    # —— 「更正算」阶段：不持有任何写锁，领单/完工可照常进行 ——
+    try:
+        read_conn = connect()
+        try:
+            projectors = load_projectors(read_conn)
+            seams = load_active_seams(read_conn)
+            fixed = load_fixed_gears(read_conn)
+        finally:
+            read_conn.close()
+
+        per_job_delay = payload.get("recompute_delay_seconds")
+        delay = float(per_job_delay) if per_job_delay is not None else config.RECOMPUTE_DELAY_SECONDS
+        if delay > 0:
+            log.info("job %s: simulated recompute delay %.2fs", job_id, delay)
+            time.sleep(delay)
+
+        if payload.get("inject_fault") and config.FAULT_HOOK_ENABLED:
+            raise RuntimeError("injected recompute fault (DOME_FAULT_HOOK enabled)")
+
+        proposed = [
+            Seam(id=s.id, ordinal=s.ordinal,
+                 a=after["a"] if s.id == target_id else s.a,
+                 b=after["b"] if s.id == target_id else s.b,
+                 dmin=after["dmin"] if s.id == target_id else s.dmin,
+                 dmax=after["dmax"] if s.id == target_id else s.dmax,
+                 version=s.version)
+            for s in seams
+        ]
+        conflict = conflict_report(projectors, proposed, fixed)
+        assignment = solve_assignment(projectors, proposed, fixed) if conflict is None else None
+    except Exception as exc:
+        log.exception("job %s recompute phase failed", job_id)
+        _mark_job_terminal_error(job_id, correction_id, job_epoch, exc)
+        return {"outcome": "error", "job_id": job_id, "error": repr(exc)}
+
+    # —— 应用阶段：短写事务，按最新生效公差（含其他接缝已先落库的更正）
+    #    与最新已发工单再复核一次；写锁把并发落库串行化，后落库者必然
+    #    看得到先落库者的结果，从而实现「两单分开可行、合起来无解时
+    #    后落库的一单退回，保留先落库结果」。 ——
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur_epoch = ensure_field_epoch(conn)
+        jrow = conn.execute("SELECT epoch FROM jobs WHERE id=?", (job_id,)).fetchone()
+        job_row_epoch = int(jrow["epoch"]) if jrow is not None else None
+        if cur_epoch != job_epoch or jrow is None or job_row_epoch != job_epoch:
+            conn.commit()
+            log.warning(
+                "job %s fenced at apply time: job_epoch=%s current_epoch=%s job_row_epoch=%s; "
+                "no rows touched (reset happened during recompute)",
+                job_id, job_epoch, cur_epoch, job_row_epoch,
+            )
+            return {
+                "outcome": "fenced", "job_id": job_id, "epoch": job_epoch,
+                "current_epoch": cur_epoch, "job_row_epoch": job_row_epoch,
+            }
+
+        target = conn.execute(
+            "SELECT * FROM seams WHERE id=? AND status='active'", (target_id,)
+        ).fetchone()
         if target is None:
             raise DomainError(404, "SEAM_NOT_FOUND", f"接缝 #{target_id} 已不存在")
         latest_fixed = load_fixed_gears(conn)
@@ -764,6 +977,14 @@ def run_correction_job(job_id: int) -> None:
         )
         ts = now_ts()
         if late_conflict is not None:
+            result_payload = {
+                "applied": False,
+                "stage": "apply_recheck",
+                "reason_code": "APPLY_TIME_JOINT_INFEASIBLE",
+                "reason": "落库复核未过：按当时生效的全部接缝公差与已发工单，"
+                          "本更正与其他已落库更正合起来不存在共同解，本单退回，先落库结果保留",
+                "conflict": late_conflict,
+            }
             conn.execute(
                 "UPDATE corrections SET status='rejected', reject_reason=?, conflict_json=?, decided_at=? "
                 "WHERE id=?",
@@ -771,62 +992,96 @@ def run_correction_job(job_id: int) -> None:
             )
             conn.execute(
                 "UPDATE jobs SET status='done', result=?, finished_at=? WHERE id=?",
-                (json.dumps({"applied": False, "reason": "apply-time recheck failed", "conflict": late_conflict},
-                            ensure_ascii=False), ts, job_id),
+                (json.dumps(result_payload, ensure_ascii=False), ts, job_id),
             )
-            log.warning("job %s correction %s rejected at apply time", job_id, corr["id"])
-        else:
-            conn.execute(
-                "UPDATE seams SET a=?, b=?, dmin=?, dmax=?, version=version+1, correction_id=?, updated_at=? "
-                "WHERE id=?",
-                (after["a"], after["b"], after["dmin"], after["dmax"], corr["id"], ts, target_id),
+            conn.commit()
+            log.warning(
+                "job %s correction %s rejected at apply time (joint infeasible, cycle_weight=%s)",
+                job_id, corr["id"], late_conflict.get("cycle_total_weight"),
             )
-            snapshot = {"reference_assignment": assignment, "recomputed_at": ts}
-            conn.execute(
-                "UPDATE corrections SET status='applied', applied_at=?, decided_at=COALESCE(decided_at, ?), "
-                "snapshot_json=? WHERE id=?",
-                (ts, ts, json.dumps(snapshot, ensure_ascii=False), corr["id"]),
-            )
-            conn.execute(
-                "UPDATE jobs SET status='done', result=?, finished_at=? WHERE id=?",
-                (json.dumps({"applied": True, "reference_assignment": assignment}, ensure_ascii=False), ts, job_id),
-            )
-            log.info("job %s correction %s applied to seam %s", job_id, corr["id"], target_id)
+            return {
+                "outcome": "rejected", "job_id": job_id, "correction_id": corr["id"],
+                "cycle_total_weight": late_conflict.get("cycle_total_weight"),
+            }
+
+        conn.execute(
+            "UPDATE seams SET a=?, b=?, dmin=?, dmax=?, version=version+1, correction_id=?, updated_at=? "
+            "WHERE id=?",
+            (after["a"], after["b"], after["dmin"], after["dmax"], corr["id"], ts, target_id),
+        )
+        snapshot = {"reference_assignment": assignment, "recomputed_at": ts}
+        conn.execute(
+            "UPDATE corrections SET status='applied', applied_at=?, decided_at=COALESCE(decided_at, ?), "
+            "snapshot_json=? WHERE id=?",
+            (ts, ts, json.dumps(snapshot, ensure_ascii=False), corr["id"]),
+        )
+        conn.execute(
+            "UPDATE jobs SET status='done', result=?, finished_at=? WHERE id=?",
+            (json.dumps({"applied": True, "reference_assignment": assignment}, ensure_ascii=False), ts, job_id),
+        )
         conn.commit()
+        log.info("job %s correction %s applied to seam %s", job_id, corr["id"], target_id)
+        return {"outcome": "applied", "job_id": job_id, "correction_id": corr["id"], "target_seam_id": target_id}
     except Exception as exc:
-        conn.rollback()
-        err_conn = connect()
         try:
-            err_conn.execute("BEGIN IMMEDIATE")
-            err_conn.execute("UPDATE jobs SET status='error', error=?, finished_at=? WHERE id=?",
-                             (repr(exc), now_ts(), job_id))
-            err_conn.execute("UPDATE corrections SET status='failed' WHERE id=?", (corr["id"],))
-            err_conn.commit()
-        except Exception:
-            err_conn.rollback()
-        finally:
-            err_conn.close()
-        raise
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        log.exception("job %s apply phase failed", job_id)
+        _mark_job_terminal_error(job_id, correction_id, job_epoch, exc)
+        return {"outcome": "error", "job_id": job_id, "error": repr(exc)}
     finally:
         conn.close()
 
 
+def run_correction_job(job_id: int) -> dict[str, Any]:
+    """按 job id 载入作业并执行（供脚本/测试/兼容调用）。
+
+    worker 池正常路径走 ``claim_next_job()`` 返回的认领快照并直接调用
+    ``execute_correction_job(job)``，以保留认领时刻盖下的 epoch；本包装重新读行，
+    主要用于同步直调与旧脚本兼容。
+    """
+    conn = connect()
+    try:
+        row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return {"outcome": "missing", "job_id": job_id}
+    return execute_correction_job(job_out(row))
+
+
 # ---------------------------------------------------------------- 重置 / 种子
 
-def reset_all() -> None:
+def reset_all() -> int:
+    """清空全场并把全场世代 +1。
+
+    世代单调递增且随重置提交：仍在重算中的旧作业持有的是旧 epoch，
+    其落库/失败收尾在 execute_correction_job 的围栏检查处被丢弃，
+    即使 SQLite 自增 id 被新场重用也不会触碰新场的接缝与作业。
+    返回新的世代号。
+    """
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        old_row = conn.execute("SELECT value FROM meta WHERE key=?", (FIELD_EPOCH_KEY,)).fetchone()
+        old_epoch = int(old_row["value"]) if old_row is not None else 0
+        new_epoch = old_epoch + 1
         for table in ("corrections", "jobs", "orders", "seams", "projectors", "meta"):
             conn.execute(f"DELETE FROM {table}")
         conn.execute("DELETE FROM sqlite_sequence")
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?)",
+            (FIELD_EPOCH_KEY, str(new_epoch)),
+        )
         conn.commit()
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
-    log.info("all venue data reset")
+    log.info("all venue data reset; field_epoch %s -> %s", old_epoch, new_epoch)
+    return new_epoch
 
 
 def seed_demo_if_empty() -> bool:

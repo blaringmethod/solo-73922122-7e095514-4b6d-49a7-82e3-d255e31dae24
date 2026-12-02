@@ -12,8 +12,15 @@ services:
       DOME_ENABLE_RESET: "true"
       # 首次启动自动载入「环形接缝 + 领单后更正被退回」演示场景
       DOME_SEED_DEMO: "true"
-      # 更正重算人为延时（秒）；设为 >0 可观察领单/完工不等待更正算完
-      DOME_RECOMPUTE_DELAY_SECONDS: "0"
+      # 更正重算全局人为延时（秒）；单条更正可用 recompute_delay_seconds 覆盖。
+      # 设为 >0 可观察领单/完工不等待更正算完；并行演示脚本会为每单自带延时。
+      DOME_RECOMPUTE_DELAY_SECONDS: "${DOME_RECOMPUTE_DELAY_SECONDS:-0}"
+      # 后台最多同时重算两单；同一接缝按入队顺序串行落库，跨接缝并行
+      DOME_WORKER_CONCURRENCY: "${DOME_WORKER_CONCURRENCY:-2}"
+      # 故障注入钩子默认关闭；只有请求显式带 inject_fault=true 且本开关为 true
+      # 时才注入失败。跑完整 parallel_corrections_check.py 的阶段 5 时可：
+      #   DOME_FAULT_HOOK=true docker compose up -d --build
+      DOME_FAULT_HOOK: "${DOME_FAULT_HOOK:-false}"
     volumes:
       - dome-data:/data
     restart: unless-stopped

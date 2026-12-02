@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# 一键自测：求解器单测 + API 流程测试 + 起真实 uvicorn 跑演示/E2E/并发脚本。
+# 一键自测：求解器单测 + API/worker 池 pytest + 起真实 uvicorn 跑全部 HTTP 脚本。
 # 用法：bash scripts/selftest.sh
+# 可选环境变量：PORT（默认 8123）、PYTHON（解释器）、DOME_RECOMPUTE_DELAY_SECONDS（默认 1）。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -17,15 +18,18 @@ export DOME_DB_PATH="$ROOT/data/selftest.db"
 export DOME_ENABLE_RESET=true
 export DOME_SEED_DEMO=false
 export DOME_RECOMPUTE_DELAY_SECONDS="${DOME_RECOMPUTE_DELAY_SECONDS:-1}"
+# 后台固定 2 槽；自测开启故障注入钩子，使 parallel_corrections_check.py 阶段 5 可实测。
+export DOME_WORKER_CONCURRENCY="${DOME_WORKER_CONCURRENCY:-2}"
+export DOME_FAULT_HOOK="${DOME_FAULT_HOOK:-true}"
 rm -f "$DOME_DB_PATH" "$DOME_DB_PATH"-wal "$DOME_DB_PATH"-shm
 
-echo "==================== 1/4 求解器单元测试 ===================="
+echo "==================== 1/5 求解器单元测试 ===================="
 "$PY" -m unittest tests.test_solver -v
 
-echo "==================== 2/4 API 流程测试 (pytest) ===================="
-"$PY" -m pytest tests/test_api_flow.py -v
+echo "==================== 2/5 API 流程 + worker 池测试 (pytest) ===================="
+"$PY" -m pytest tests/test_api_flow.py tests/test_worker_pool.py -v
 
-echo "==================== 3/4 启动真实 uvicorn (port $PORT) ===================="
+echo "==================== 3/5 启动真实 uvicorn (port $PORT) ===================="
 "$PY" -m uvicorn app.main:app --host 127.0.0.1 --port "$PORT" > /tmp/dome-selftest-uvicorn.log 2>&1 &
 UVI_PID=$!
 cleanup() {
@@ -44,10 +48,13 @@ for _ in $(seq 1 60); do
 done
 curl -fsS "http://127.0.0.1:$PORT/api/health" && echo
 
-echo "==================== 4/4 HTTP 脚本：演示 / E2E / 并发 ===================="
+echo "==================== 4/5 HTTP 脚本：主演示 / E2E / 并发领单 ===================="
 "$PY" scripts/demo_reject_correction.py --base-url "http://127.0.0.1:$PORT"
 "$PY" scripts/e2e_checks.py --base-url "http://127.0.0.1:$PORT" --recompute-delay "$DOME_RECOMPUTE_DELAY_SECONDS"
 "$PY" scripts/concurrency_check.py --base-url "http://127.0.0.1:$PORT"
+
+echo "==================== 5/5 HTTP 脚本：并行/互斥/围栏/失败释放 实测 ===================="
+"$PY" scripts/parallel_corrections_check.py --base-url "http://127.0.0.1:$PORT" --concurrency "$DOME_WORKER_CONCURRENCY"
 
 echo
 echo "ALL_SELFTESTS_PASSED"
